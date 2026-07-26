@@ -47,6 +47,7 @@ RUN pip install --no-cache-dir \
     "gunicorn>=23,<24" \
     "python-json-logger>=3,<4" \
     "redis>=5,<6" \
+    "PyJWT>=2.9,<3" \
     "pytest>=9" \
     "pytest-django>=4.11"
 

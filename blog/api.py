@@ -31,6 +31,10 @@ from blog.schemas import (
     UserDetailOut,
 )
 
+# JWTAuth is django-ninja's HttpBearer auth class.
+# Import here to avoid circular imports (auth.py imports models).
+from blog.auth import jwt_auth
+
 router = Router()
 logger = logging.getLogger("blog.api")
 
@@ -313,17 +317,25 @@ def get_post(request, post_id: int):
     return result
 
 
-@router.post("/posts", response=PostCreateOut)
+@router.post("/posts", response=PostCreateOut, auth=jwt_auth)
 def create_post(request, payload: PostCreateIn):
     """Create a new post.
+
+    Auth required: Only authenticated users can create posts.
+    The authenticated user becomes the author (payload.author_id is ignored
+    in favor of the token's user_id). This prevents users from creating
+    posts as someone else.
 
     After creation, invalidates the post list cache so the new post
     appears in subsequent list requests. Without this, the cache would
     serve stale data until the TTL expires.
     """
-    author = get_object_or_404(User, id=payload.author_id)
+    user = request.auth
+    # Use the authenticated user as author, not the payload's author_id.
+    # This prevents privilege escalation: a user cannot create posts as
+    # another user by sending a different author_id.
     post = Post.objects.create(
-        author=author,
+        author=user,
         title=payload.title,
         body=payload.body,
     )
@@ -335,16 +347,20 @@ def create_post(request, payload: PostCreateIn):
     return {"id": post.id, "title": post.title}
 
 
-@router.post("/posts/{post_id}/comments", response=CommentCreateOut)
+@router.post("/posts/{post_id}/comments", response=CommentCreateOut, auth=jwt_auth)
 def create_comment(request, post_id: int, payload: CommentCreateIn):
     """Add a comment to a post.
+
+    Auth required: Only authenticated users can comment.
+    The authenticated user becomes the author (same privilege escalation
+    prevention as create_post).
 
     Invalidates the post detail cache so the new comment appears
     in subsequent detail requests.
     """
+    user = request.auth
     post = get_object_or_404(Post, id=post_id)
-    author = get_object_or_404(User, id=payload.author_id)
-    comment = Comment.objects.create(post=post, author=author, body=payload.body)
+    comment = Comment.objects.create(post=post, author=user, body=payload.body)
 
     # Invalidate the specific post detail cache.
     cache.delete(f"posts:detail:{post_id}")

@@ -18,6 +18,11 @@ TITLE_POOL_SIZE = 10_000
 BODY_POOL_SIZE = 10_000
 BATCH = 1000
 
+# Default password for all seeded users. In production, users set their own
+# password via the register endpoint. This exists so the API can be tested
+# with auth without creating 1000 unique passwords.
+DEFAULT_SEED_PASSWORD = "testpass123"
+
 
 class Command(BaseCommand):
     help = "Seed the database with users, tags, posts, and comments."
@@ -50,6 +55,12 @@ class Command(BaseCommand):
         ]
         with transaction.atomic():
             User.objects.bulk_create(users, batch_size=BATCH)
+        # Set password for all seeded users. bulk_create doesn't call
+        # save(), so set_password() must be called separately.
+        users = list(User.objects.all())
+        for user in users:
+            user.set_password(DEFAULT_SEED_PASSWORD)
+        User.objects.bulk_update(users, ["password_hash"], batch_size=BATCH)
         users = list(User.objects.all().only("id"))
         user_ids = [u.id for u in users]
 

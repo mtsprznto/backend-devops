@@ -104,29 +104,109 @@ GitHub Actions pipeline with 4 stages: lint, test (PostgreSQL service container)
 **Helm Chart**
 Templated Kubernetes deployment in `helm/blog-service/`. Includes deployment, service, ingress, HPA, and PDB templates. Values configurable per-environment.
 
+### Phase 4: Security Layer
+
+**JWT Authentication**
+Implemented JWT-based authentication with two token tiers:
+
+- **Access token**: 15-minute lifetime, contains user_id. Used for API requests.
+- **Refresh token**: 7-day lifetime, contains user_id. Used to get new access tokens.
+
+Key decisions:
+- **PBKDF2 over bcrypt/argon2**: No C dependency, sufficient for API tokens. Django's default hasher (SHA256, 600k iterations). For financial apps, switch to Argon2 via `PASSWORD_HASHERS` setting.
+- **HMAC-SHA256 over RSA**: Single-server deployment. RSA is for multi-service where services don't share secrets. One key is simpler and faster.
+- **Bearer header over cookies**: API-first design. Headers work for any client (mobile, CLI, service-to-service). Cookies are for browser-based apps.
+- **PyJWT over python-jose**: PyJWT is lighter, actively maintained, and sufficient for HMAC-based tokens. python-jose adds RSA/EC support we don't need.
+
+Endpoints:
+| Endpoint | Method | Auth | Description |
+|----------|--------|------|-------------|
+| `/api/auth/login` | POST | No | Authenticate, return token pair |
+| `/api/auth/register` | POST | No | Register new user, return token pair |
+| `/api/auth/refresh` | POST | No | Exchange refresh token for new pair |
+| `/api/auth/me` | GET | Yes | Return authenticated user profile |
+
+**Protected Endpoints**
+Write endpoints require authentication. Read endpoints are public (anyone can read a blog).
+
+| Endpoint | Auth | Rationale |
+|----------|------|-----------|
+| `GET /api/posts` | No | Public content |
+| `GET /api/posts/{id}` | No | Public content |
+| `GET /api/posts/search` | No | Public content |
+| `GET /api/posts/by-tag/{slug}` | No | Public content |
+| `POST /api/posts` | Yes | Only authenticated users can write |
+| `POST /api/posts/{id}/comments` | Yes | Only authenticated users can comment |
+| `GET /api/users/{id}` | No | Public profile |
+| `GET /api/users/find` | No | Public lookup |
+
+**Privilege Escalation Prevention**
+The `create_post` and `create_comment` endpoints use `request.auth` (the JWT-authenticated user) as the author, ignoring any `author_id` in the request body. This prevents users from creating content as someone else.
+
+**Anti-User-Enumeration**
+The `authenticate_user()` function computes `make_password(password)` even when the user does not exist. This equalizes response time (~100ms for hash computation) so an attacker cannot distinguish "user not found" from "wrong password" by timing the response.
+
+Login and register endpoints return the same generic error message for all validation failures (wrong password, nonexistent user, duplicate username).
+
+**Rate Limiting Middleware**
+Implemented a fixed-window counter per IP with two tiers:
+
+| Path | Limit | Rationale |
+|------|-------|-----------|
+| `/api/auth/*` | 10 requests/minute | Prevent brute-force credential guessing |
+| All other paths | 100 requests/minute | Prevent abuse without affecting normal use |
+
+Returns `429 Too Many Requests` with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers.
+
+Why fixed window over sliding window: Simpler to implement, industry standard (nginx, Cloudflare), sufficient accuracy for rate limiting.
+
+**Security Headers Middleware**
+Added to all responses:
+
+| Header | Value | Purpose |
+|--------|-------|---------|
+| `Strict-Transport-Security` | `max-age=31536000; includeSubDomains` | Force HTTPS for 1 year |
+| `X-Content-Type-Options` | `nosniff` | Prevent MIME type sniffing |
+| `X-Frame-Options` | `DENY` | Prevent clickjacking |
+| `Referrer-Policy` | `strict-origin-when-cross-origin` | Control referrer information |
+| `Permissions-Policy` | `camera=(), microphone=(), ...` | Disable unused browser features |
+| `Cache-Control` | `no-store, no-cache, must-revalidate` | Prevent API response caching |
+
+**Request Logging Middleware**
+Logs every request with: method, path, status code, response time (ms), user ID. Does NOT log request bodies (may contain passwords). Provides an audit trail for security investigations.
+
+**Tests**
+22 tests covering:
+- Auth: login (success, wrong password, nonexistent user), register (success, short password, duplicate), refresh (success, invalid token, wrong token type), me (success, requires auth)
+- Posts: list (published, pagination), detail, create (requires auth, with auth, privilege escalation, invalid/expired token)
+- Comments: create (requires auth, with auth, invalid token)
+
 ---
 
 ## What Was Deliberately Skipped
 
 | Area | Reason |
 |------|--------|
-| Authentication/Authorization | Challenge explicitly excludes implementation. Design documented in SPEC section 7. |
 | Celery/background tasks | No async jobs exist in the current scope. View counts are handled atomically. |
 | Elasticsearch | pg_trigram handles substring search at 100k documents. Justified at 1M+ or when faceted search is required. |
 | Read replicas | Single PostgreSQL with proper indexes handles current load. Justified at ~10k QPS. |
-| Rate limiting | Best handled at infrastructure layer (ingress controller, WAF). |
 | WAF | Platform-level decision, not application-level. |
+| RBAC (role-based access control) | All authenticated users have the same permissions. Justified when admin/editor roles are needed. |
+| Token blacklist/revocation | Refresh tokens are implicitly rotated (new pair on each refresh). Justified when explicit logout/session management is needed. |
+| Email verification | Registration returns tokens immediately. Justified when email delivery infrastructure is available. |
 
 ---
 
 ## What Comes Next
 
-1. **JWT-based authentication with RBAC** -- Required before user-facing deployment.
-2. **Cursor-based pagination** -- When dataset grows beyond 500k posts or infinite-scroll UX is required.
-3. **Elasticsearch or Meilisearch** -- When search requires fuzzy matching, synonyms, or faceted results.
-4. **Read replicas** -- When read throughput approaches single-node PostgreSQL limits.
-5. **Load testing with k6** -- Validate performance targets under realistic concurrent load.
-6. **Event-driven architecture** -- When the system needs to react to post/comment changes.
+1. **RBAC (role-based access control)** -- When admin/editor roles are needed (e.g., only editors can publish, only admins can delete).
+2. **Token blacklist in Redis** -- When explicit logout or session revocation is required.
+3. **Email verification** -- When the app needs to confirm user identity before granting access.
+4. **Cursor-based pagination** -- When dataset grows beyond 500k posts or infinite-scroll UX is required.
+5. **Elasticsearch or Meilisearch** -- When search requires fuzzy matching, synonyms, or faceted results.
+6. **Read replicas** -- When read throughput approaches single-node PostgreSQL limits.
+7. **Load testing with k6** -- Validate performance targets under realistic concurrent load.
+8. **Event-driven architecture** -- When the system needs to react to post/comment changes.
 
 ---
 

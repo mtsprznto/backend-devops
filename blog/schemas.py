@@ -97,7 +97,6 @@ class PaginatedResponse(Schema):
 
 
 class PostCreateIn(Schema):
-    author_id: int
     title: str
     body: str
     tag_slugs: list[str] = []
@@ -109,9 +108,54 @@ class PostCreateOut(Schema):
 
 
 class CommentCreateIn(Schema):
-    author_id: int
     body: str
 
 
 class CommentCreateOut(Schema):
     id: int
+
+
+# =============================================================================
+# Auth schemas
+# =============================================================================
+
+
+class TokenPairOut(Schema):
+    """JWT token pair returned on login/register/refresh.
+
+    Why two tokens: Access token (15min) for API requests, refresh token
+    (7 days) to get new access tokens without re-entering credentials.
+    """
+
+    access: str
+    refresh: str
+    token_type: str = "bearer"
+    expires_in: int = 900  # 15 minutes in seconds
+
+
+class LoginIn(Schema):
+    username: str
+    password: str
+
+
+class RegisterIn(Schema):
+    username: str
+    email: str
+    display_name: str
+    password: str
+
+
+class RefreshIn(Schema):
+    refresh: str
+
+
+class MeOut(Schema):
+    """Authenticated user profile. Same as UserDetailOut but without counts
+    (counts require extra queries -- only returned on explicit /users/{id}).
+    """
+
+    id: int
+    username: str
+    display_name: str
+    email: str
+    bio: str

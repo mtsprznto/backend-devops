@@ -43,6 +43,15 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    # Security headers first -- they apply to all responses, including errors.
+    "blog.middleware.SecurityHeadersMiddleware",
+    # Rate limiting before common middleware -- reject oversized/abusive
+    # requests before they reach URL routing or view logic.
+    "blog.middleware.RateLimitMiddleware",
+    # Request logging after rate limiting -- we don't want to log rejected
+    # requests as normal traffic (they'd skew performance metrics).
+    "blog.middleware.RequestLoggingMiddleware",
+    # Django built-in middleware (order matters):
     "django.middleware.security.SecurityMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
