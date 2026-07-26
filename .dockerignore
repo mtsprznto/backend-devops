@@ -44,3 +44,10 @@ conftest.py
 
 # Static files (collected at build time, not copied from host)
 staticfiles/
+
+# Kubernetes/Helm (deployment config, not app code)
+k8s/
+helm/
+
+# CI/CD (GitHub Actions config)
+.github/

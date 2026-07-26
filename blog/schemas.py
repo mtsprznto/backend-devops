@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any
 
 from ninja import Schema
+from pydantic import Field
 
 
 # =============================================================================
@@ -97,9 +98,18 @@ class PaginatedResponse(Schema):
 
 
 class PostCreateIn(Schema):
-    title: str
-    body: str
-    tag_slugs: list[str] = []
+    """Input schema for creating a post.
+
+    Why max_length:
+    - title: 255 chars prevents DB bloat and keeps index scans efficient.
+    - body: 50,000 chars is generous for blog content but prevents abuse.
+      Without limits, an attacker can send GB-sized payloads that exhaust
+      memory during serialization and fill the database with useless data.
+    - tag_slugs: Max 20 tags per post prevents excessive M2M JOINs.
+    """
+    title: str = Field(max_length=255)
+    body: str = Field(max_length=50000)
+    tag_slugs: list[str] = Field(default=[], max_length=20)
 
 
 class PostCreateOut(Schema):
@@ -108,7 +118,13 @@ class PostCreateOut(Schema):
 
 
 class CommentCreateIn(Schema):
-    body: str
+    """Input schema for creating a comment.
+
+    Why max_length: Same as PostCreateIn.body. Comment bodies are stored
+    verbatim and serialized in post detail responses. Unbounded input
+    enables DoS via memory exhaustion.
+    """
+    body: str = Field(max_length=10000)
 
 
 class CommentCreateOut(Schema):
@@ -134,15 +150,15 @@ class TokenPairOut(Schema):
 
 
 class LoginIn(Schema):
-    username: str
-    password: str
+    username: str = Field(max_length=64)
+    password: str = Field(max_length=128)
 
 
 class RegisterIn(Schema):
-    username: str
-    email: str
-    display_name: str
-    password: str
+    username: str = Field(max_length=64)
+    email: str = Field(max_length=255)
+    display_name: str = Field(max_length=128)
+    password: str = Field(max_length=128)
 
 
 class RefreshIn(Schema):

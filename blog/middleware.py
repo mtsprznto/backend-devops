@@ -121,23 +121,40 @@ class RateLimitMiddleware:
 
     @staticmethod
     def _get_client_ip(request) -> str:
-        """Extract client IP from request.
+        """Extract client IP from request, resistant to XFF spoofing.
 
-        Why X-Forwarded-For: In production, the app sits behind a reverse
-        proxy (nginx, ALB, Cloudflare). The client IP is in X-Forwarded-For.
-        Without this, all requests appear to come from the proxy's IP.
+        How it works:
+        - TRUSTED_PROXY_COUNT=0 (default): Always use REMOTE_ADDR.
+          X-Forwarded-For is completely ignored. Safe for direct access.
+        - TRUSTED_PROXY_COUNT=N: Take the Nth-from-last value from XFF.
+          This skips client-injected IPs and uses only IPs from our
+          trusted proxies.
 
-        Why check X-Forwarded-For first: The proxy sets this header. If it's
-        not set (direct access in dev), fall back to REMOTE_ADDR.
+        Example with TRUSTED_PROXY_COUNT=1 (one proxy like nginx):
+          XFF: "client-ip, proxy-ip" → takes proxy-ip's predecessor = client-ip
+          XFF: "spoofed, client-ip, proxy-ip" → takes client-ip (correct)
 
-        Security note: X-Forwarded-For can be spoofed by clients. In production,
-        configure the reverse proxy to append (not replace) this header, and
-        only trust the last value added by your proxy.
+        Why not just take the first IP: A client can set
+        "X-Forwarded-For: 1.2.3.4" and the first IP would be spoofed.
+        Taking the Nth-from-last ensures we only trust IPs added by
+        our known proxy chain.
+
+        Security note: If TRUSTED_PROXY_COUNT is misconfigured (too high),
+        all requests appear to come from the same proxy IP, making rate
+        limiting ineffective. If too low, spoofed IPs are trusted.
         """
+        from django.conf import settings
+        proxy_count = getattr(settings, "TRUSTED_PROXY_COUNT", 0)
+
         xff = request.META.get("HTTP_X_FORWARDED_FOR")
-        if xff:
-            # Take the first IP (original client), not the last (proxy)
-            return xff.split(",")[0].strip()
+        if xff and proxy_count > 0:
+            # XFF format: "client, proxy1, proxy2, ..."
+            ips = [ip.strip() for ip in xff.split(",")]
+            # Take the Nth-from-last (skip N proxy-added IPs from the right)
+            idx = max(0, len(ips) - proxy_count - 1)
+            return ips[idx]
+
+        # Default: always use REMOTE_ADDR (safe for direct access)
         return request.META.get("REMOTE_ADDR", "unknown")
 
 
@@ -151,20 +168,34 @@ class SecurityHeadersMiddleware:
     this is a REST API (not a browser app), the API docs (/api/docs) are
     served by the same application, and browsers will enforce these headers.
 
-    Headers added:
-    - Strict-Transport-Security (HSTS): Force HTTPS for 1 year. Prevents
-      protocol downgrade attacks. Only effective over HTTPS.
+    Headers added (OWASP 2026 best practices):
+    - Content-Security-Policy (CSP): Define allowed resource sources.
+      Blocks inline scripts, frames from other origins, and base tag injection.
+      The single most important header for XSS prevention.
+    - Strict-Transport-Security (HSTS): Force HTTPS for 2 years. Prevents
+      protocol downgrade attacks. preload allows browser HSTS preload list.
     - X-Content-Type-Options: Prevent MIME type sniffing. Browsers won't
       try to guess the content type from the response body.
-    - X-Frame-Options: Prevent clickjacking. The API docs page cannot be
-      embedded in an iframe on another site.
+    - X-Frame-Options: Prevent clickjacking. Deprecated browsers still
+      read this; modern browsers use CSP frame-ancestors instead.
+    - X-XSS-Protection: Explicitly disable the legacy XSS auditor.
+      The auditor was removed from Chrome/Edge/Firefox and can introduce
+      new vulnerabilities. CSP replaces it.
     - Referrer-Policy: Control how much referrer information is sent.
       "strict-origin-when-cross-origin" sends full URL for same-origin,
       origin only for cross-origin.
     - Permissions-Policy: Disable browser features not needed by the API
       (camera, microphone, geolocation, etc.).
+    - Cross-Origin-Opener-Policy (COOP): Isolate browsing context. Prevents
+      cross-origin window attacks (Spectre-type side channels).
+    - Cross-Origin-Resource-Policy (CORP): Prevent other origins from
+      loading resources. Blocks cross-origin resource inclusion attacks.
     - Cache-Control: Prevent caching of API responses. Browsers and proxies
       should not cache dynamic content by default.
+
+    References:
+    - OWASP HTTP Security Response Headers (2026)
+    - GF.dev Complete Guide to HTTP Security Headers (2026-03-29)
     """
 
     def __init__(self, get_response):
@@ -173,13 +204,76 @@ class SecurityHeadersMiddleware:
     def __call__(self, request):
         response = self.get_response(request)
 
-        response["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        # CSP: Restrict resource loading to same origin.
+        # - default-src 'self': Only load resources from same origin by default.
+        # - script-src 'self': No inline scripts, no external CDN scripts.
+        # - style-src 'self' 'unsafe-inline': Allow inline styles (needed for
+        #   API docs rendering). 'unsafe-inline' for styles is lower risk than
+        #   for scripts because CSS cannot execute JavaScript.
+        # - img-src 'self' data:: Allow images from same origin and data URIs
+        #   (used by API docs for icons/logos).
+        # - font-src 'self': Only same-origin fonts.
+        # - frame-ancestors 'none': Modern replacement for X-Frame-Options.
+        #   Prevents embedding in iframes from ANY origin.
+        # - base-uri 'self': Prevents <base href> injection that could redirect
+        #   all relative URLs to an attacker-controlled domain.
+        # - form-action 'self': Prevents forms from submitting to external origins.
+        # - upgrade-insecure-requests: Automatically upgrade HTTP to HTTPS.
+        response["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "script-src 'self'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; "
+            "font-src 'self'; "
+            "frame-ancestors 'none'; "
+            "base-uri 'self'; "
+            "form-action 'self'; "
+            "upgrade-insecure-requests"
+        )
+
+        # HSTS: Force HTTPS for 2 years (63072000s). Include all subdomains.
+        # preload: Eligible for browser HSTS preload lists, eliminating the
+        # first-request vulnerability (user types http:// before HTTPS kicks in).
+        response["Strict-Transport-Security"] = (
+            "max-age=63072000; includeSubDomains; preload"
+        )
+
+        # Prevent MIME type sniffing. Browsers must respect the Content-Type
+        # header. Without this, a file named image.jpg containing JavaScript
+        # could be sniffed and executed as script.
         response["X-Content-Type-Options"] = "nosniff"
+
+        # Clickjacking defense (legacy). Modern browsers use CSP frame-ancestors.
+        # Both are set for backward compatibility with older browsers.
         response["X-Frame-Options"] = "DENY"
+
+        # Explicitly disable the legacy XSS auditor. The auditor was removed
+        # from Chrome 78+ and was found to introduce new vulnerabilities in
+        # some configurations. CSP is the replacement.
+        response["X-XSS-Protection"] = "0"
+
+        # Control referrer information leakage. Same-origin gets full URL
+        # (useful for analytics). Cross-origin gets only the origin (no path,
+        # no query parameters that might contain tokens or PII).
         response["Referrer-Policy"] = "strict-origin-when-cross-origin"
+
+        # Disable browser features the API does not use. Prevents compromised
+        # third-party scripts (if any) from accessing hardware APIs.
         response["Permissions-Policy"] = (
             "camera=(), microphone=(), geolocation=(), payment=()"
         )
+
+        # Isolate browsing context. Prevents cross-origin windows from
+        # referencing each other (mitigates Spectre-type side-channel attacks).
+        response["Cross-Origin-Opener-Policy"] = "same-origin"
+
+        # Prevent other origins from loading our resources (images, scripts,
+        # etc.) via <img>, <script>, etc. tags. Defense in depth against
+        # cross-origin resource inclusion attacks.
+        response["Cross-Origin-Resource-Policy"] = "same-origin"
+
+        # Prevent caching of API responses. Browsers and proxies should not
+        # cache dynamic content by default.
         response["Cache-Control"] = "no-store, no-cache, must-revalidate"
 
         return response

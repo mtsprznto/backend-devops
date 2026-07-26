@@ -33,10 +33,12 @@
 #    can write.
 
 import logging
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import jwt
 from django.conf import settings
+from django.core.cache import cache
 from ninja.security import HttpBearer
 
 from blog.models import User
@@ -59,6 +61,9 @@ REFRESH_TOKEN_LIFETIME = timedelta(days=7)
 ALGORITHM = "HS256"
 TOKEN_ISSUER = "blog-api"
 
+# Redis cache key prefix for blacklisted tokens.
+BLACKLIST_PREFIX = "token:blacklist:"
+
 
 # =============================================================================
 # Token creation
@@ -68,6 +73,8 @@ def create_access_token(user_id: int) -> str:
 
     The payload contains:
     - sub: Subject (user ID). Standard JWT claim.
+    - jti: JWT ID. Unique identifier for this token. Used for blacklisting
+      and audit trails. UUID4 prevents collisions.
     - exp: Expiration time. Django's SECRET_KEY signs this.
     - iat: Issued at. Used for token age validation.
     - iss: Issuer. Identifies our API.
@@ -76,6 +83,7 @@ def create_access_token(user_id: int) -> str:
     now = datetime.now(timezone.utc)
     payload = {
         "sub": str(user_id),  # PyJWT 2.x requires sub to be a string
+        "jti": str(uuid.uuid4()),
         "exp": now + ACCESS_TOKEN_LIFETIME,
         "iat": now,
         "iss": TOKEN_ISSUER,
@@ -90,10 +98,14 @@ def create_refresh_token(user_id: int) -> str:
     Same structure as access token but with different lifetime and type.
     The refresh token is used to obtain new access tokens without
     re-authenticating (entering username/password again).
+
+    The jti claim allows us to blacklist this specific token when it is
+    used for refresh (token rotation) or when the user logs out.
     """
     now = datetime.now(timezone.utc)
     payload = {
         "sub": str(user_id),  # PyJWT 2.x requires sub to be a string
+        "jti": str(uuid.uuid4()),
         "exp": now + REFRESH_TOKEN_LIFETIME,
         "iat": now,
         "iss": TOKEN_ISSUER,
@@ -106,7 +118,10 @@ def decode_token(token: str, expected_type: str = "access") -> dict | None:
     """Decode and validate a JWT token.
 
     Returns the payload dict if valid, None if invalid.
-    Validates: signature, expiration, issuer, token type.
+    Validates: signature, expiration, issuer, token type, blacklist.
+
+    For refresh tokens, also checks the Redis blacklist. This prevents
+    reuse of refresh tokens after rotation or logout.
 
     Why return None instead of raising: The caller needs to return a 401
     response. Raising exceptions would require try/except at every call site.
@@ -134,6 +149,14 @@ def decode_token(token: str, expected_type: str = "access") -> dict | None:
         )
         return None
 
+    # Check blacklist for refresh tokens (access tokens are short-lived,
+    # blacklisting them adds complexity without meaningful security benefit).
+    if expected_type == "refresh":
+        jti = payload.get("jti")
+        if jti and is_token_blacklisted(jti):
+            logger.warning("Refresh token blacklisted: jti=%s", jti)
+            return None
+
     # Normalize sub to int (PyJWT 2.x stores sub as string)
     sub = payload.get("sub")
     if sub is not None:
@@ -144,6 +167,49 @@ def decode_token(token: str, expected_type: str = "access") -> dict | None:
             return None
 
     return payload
+
+
+# =============================================================================
+# Token blacklist (Redis-backed)
+# =============================================================================
+# Why Redis for blacklisting:
+# - Tokens expire naturally via `exp` claim. Blacklist TTL matches token
+#   lifetime, so entries self-clean without manual garbage collection.
+# - Redis is already in the stack (used for caching). No new infrastructure.
+# - For multi-server deployments, Redis is shared across all instances.
+# - For single-server deployments, Redis is still better than in-memory
+#   because it survives process restarts (unlike Python dict).
+#
+# Why blacklist refresh tokens but not access tokens:
+# - Access tokens expire in 15 minutes. Blacklisting adds complexity
+#   (every request checks Redis) for a 15-minute window.
+# - Refresh tokens expire in 7 days. A stolen refresh token gives
+#   extended access. Blacklisting immediately revokes it.
+# - For higher security (e.g., financial apps), blacklist both.
+
+def blacklist_token(jti: str, lifetime: timedelta) -> None:
+    """Add a token's jti to the blacklist.
+
+    The TTL matches the token's remaining lifetime. After expiry,
+    the entry is automatically removed by Redis, so there is no
+    memory leak or manual cleanup needed.
+    """
+    cache.set(f"{BLACKLIST_PREFIX}{jti}", 1, timeout=int(lifetime.total_seconds()))
+    logger.info("Token blacklisted: jti=%s", jti)
+
+
+def is_token_blacklisted(jti: str) -> bool:
+    """Check if a token's jti is in the blacklist.
+
+    Returns False if Redis is unavailable (fail-open). This is intentional:
+    a Redis outage should not lock all users out. The worst case is that
+    a blacklisted token is accepted for a short period.
+    """
+    try:
+        return cache.get(f"{BLACKLIST_PREFIX}{jti}") is not None
+    except Exception:
+        logger.warning("Blacklist check failed (Redis unavailable), allowing token")
+        return False
 
 
 # =============================================================================
@@ -208,6 +274,12 @@ def authenticate_user(username: str, password: str) -> User | None:
     Returns the User object if valid, None if invalid.
     Why not raise exceptions: Same reason as decode_token -- returning None
     keeps the caller simple and avoids exception-driven control flow.
+
+    Password migration: On successful login, if the stored hash was made by
+    a non-preferred hasher (e.g., PBKDF2 when Argon2id is preferred),
+    the password is automatically rehashed with the preferred hasher.
+    This provides zero-downtime migration: existing users are migrated
+    on their next login. No batch script or downtime needed.
     """
     try:
         user = User.objects.get(username=username)
@@ -221,5 +293,25 @@ def authenticate_user(username: str, password: str) -> User | None:
 
     if not user.check_password(password):
         return None
+
+    # Auto-migrate password hash if it was made by an older hasher.
+    # check_password() verifies the hash regardless of algorithm, but does
+    # not rehash. We check if the stored hash matches the preferred hasher
+    # and rehash if not. This is transparent to the user -- they don't
+    # need to do anything special.
+    from django.contrib.auth.hashers import get_hashers, identify_hasher
+    try:
+        stored_hasher = identify_hasher(user.password_hash)
+        preferred_hasher_cls = get_hashers()[0]
+        if stored_hasher.algorithm != preferred_hasher_cls.algorithm:
+            user.set_password(password)
+            user.save(update_fields=["password_hash"])
+            logger.info(
+                "Password hash migrated: user=%s from=%s to=%s",
+                user.username, stored_hasher.algorithm, preferred_hasher_cls.algorithm,
+            )
+    except Exception:
+        # Never fail login due to hash migration. Log and continue.
+        logger.debug("Hash migration check skipped for user=%s", user.username)
 
     return user

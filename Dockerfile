@@ -48,6 +48,7 @@ RUN pip install --no-cache-dir \
     "python-json-logger>=3,<4" \
     "redis>=5,<6" \
     "PyJWT>=2.9,<3" \
+    "argon2-cffi>=23.1" \
     "pytest>=9" \
     "pytest-django>=4.11"
 

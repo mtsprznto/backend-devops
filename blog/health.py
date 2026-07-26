@@ -61,7 +61,10 @@ def ready(request):
         checks["database"] = "ok"
     except Exception as e:
         logger.error("Database health check failed: %s", e)
-        checks["database"] = f"error: {type(e).__name__}"
+        # Never expose exception details in production. The error type
+        # (e.g., "OperationalError") reveals database technology and
+        # configuration to an attacker performing reconnaissance.
+        checks["database"] = "error"
         healthy = False
 
     # Redis check (optional -- if Redis is configured).
@@ -75,7 +78,7 @@ def ready(request):
             healthy = False
     except Exception as e:
         logger.warning("Cache health check failed: %s", e)
-        checks["cache"] = f"error: {type(e).__name__}"
+        checks["cache"] = "error"
         # Cache failure is not fatal -- the app can operate without cache.
         # It just means higher database load.
 

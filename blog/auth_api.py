@@ -17,7 +17,10 @@ from django.http import JsonResponse
 from ninja import Router
 
 from blog.auth import (
+    ACCESS_TOKEN_LIFETIME,
+    REFRESH_TOKEN_LIFETIME,
     authenticate_user,
+    blacklist_token,
     create_access_token,
     create_refresh_token,
     decode_token,
@@ -123,23 +126,35 @@ def register(request, payload: RegisterIn):
 
 @router.post("/auth/refresh", response=TokenPairOut)
 def refresh_token(request, payload: RefreshIn):
-    """Exchange a refresh token for a new token pair.
-
-    Why refresh instead of long-lived access tokens:
-    - If an access token is leaked, it expires in 15 minutes.
-    - If a refresh token is leaked, the attacker can still get new tokens
-      until the refresh token expires (7 days) or is revoked.
-    - Revoking all refresh tokens for a user (e.g., on password change)
-      invalidates all sessions without affecting other users.
+    """Exchange a refresh token for a new token pair (token rotation).
 
     Token rotation: Each refresh generates a new pair. The old refresh
-    token is implicitly invalidated by the new exp time (the client
-    should discard the old one). For higher security, maintain a
-    refresh token blacklist in Redis.
+    token is BLACKLISTED immediately, preventing reuse. This is the
+    OWASP-recommended pattern for JWT refresh tokens.
+
+    Why blacklist on refresh:
+    - If an attacker intercepts a refresh token and uses it, the legitimate
+      user's next refresh attempt will fail (old token blacklisted).
+      This detects token theft and forces re-authentication.
+    - Without blacklisting, both the attacker and the user could use the
+      same refresh token indefinitely.
+
+    Why fail-open on Redis errors:
+    - A Redis outage should not lock all users out of their sessions.
+    - The worst case: a blacklisted token is accepted for a short period.
+    - This is acceptable because access tokens (15min) are the primary
+      security boundary. Refresh tokens are a convenience layer.
     """
     payload_data = decode_token(payload.refresh, expected_type="refresh")
     if payload_data is None:
         return JsonResponse({"detail": "Invalid or expired refresh token"}, status=401)
+
+    # Blacklist the old refresh token BEFORE issuing new ones.
+    # This ensures that even if the new token generation fails, the old
+    # token cannot be reused.
+    jti = payload_data.get("jti")
+    if jti:
+        blacklist_token(jti, REFRESH_TOKEN_LIFETIME)
 
     user_id = payload_data.get("sub")
     try:
@@ -149,6 +164,33 @@ def refresh_token(request, payload: RefreshIn):
 
     logger.info("Token refreshed for user: %s", user.username)
     return _token_response(user)
+
+
+@router.post("/auth/logout")
+def logout(request, payload: RefreshIn):
+    """Blacklist a refresh token (logout).
+
+    Why a separate logout endpoint:
+    - JWT tokens are stateless. Without a blacklist, there is no way to
+      invalidate a token before it expires.
+    - This endpoint accepts a refresh token and blacklists it. The client
+      should also discard the access token locally.
+    - After logout, the refresh token cannot be used to obtain new tokens.
+
+    Security notes:
+    - Returns 200 even if the token is already blacklisted or invalid.
+      This prevents an attacker from learning whether a token was valid.
+    - The access token is NOT blacklisted (it expires in 15 minutes).
+    """
+    payload_data = decode_token(payload.refresh, expected_type="refresh")
+    if payload_data is not None:
+        jti = payload_data.get("jti")
+        if jti:
+            blacklist_token(jti, REFRESH_TOKEN_LIFETIME)
+        logger.info("User logged out: sub=%s", payload_data.get("sub"))
+
+    # Always return 200 to prevent token validation discovery.
+    return {"detail": "Logged out"}
 
 
 @router.get("/auth/me", response=MeOut, auth=jwt_auth)

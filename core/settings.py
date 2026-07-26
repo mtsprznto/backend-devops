@@ -29,6 +29,29 @@ DEBUG = env.bool("DEBUG", default=False)
 ALLOWED_HOSTS = env.list("ALLOWED_HOSTS", default=["localhost", "127.0.0.1"])
 
 
+# -- Proxy configuration ------------------------------------------------------
+# TRUSTED_PROXY_COUNT: Number of reverse proxies between the internet and
+# the application. Used by rate limiting to extract the real client IP from
+# X-Forwarded-For safely.
+#
+# - 0 (default): Always use REMOTE_ADDR. XFF is completely ignored.
+#   Safe for direct access and development.
+# - 1: Behind one proxy (e.g., nginx, ALB). Takes the 2nd-from-last IP.
+# - 2: Behind two proxies (e.g., CDN + nginx). Takes the 3rd-from-last IP.
+#
+# Why this matters: X-Forwarded-For can be spoofed by clients. A client can
+# send "X-Forwarded-For: 1.2.3.4" and the app would rate-limit that IP
+# instead of the real one. By specifying TRUSTED_PROXY_COUNT, we only trust
+# IPs added by our known proxies, not client-injected values.
+#
+# How to calculate: Count the proxies between the internet and your app.
+# Typical setups:
+# - Cloudflare + nginx = 2
+# - AWS ALB = 1
+# - Direct (no proxy) = 0
+TRUSTED_PROXY_COUNT = env.int("TRUSTED_PROXY_COUNT", default=0)
+
+
 # -- Applications --------------------------------------------------------------
 
 INSTALLED_APPS = [
@@ -102,12 +125,82 @@ CONN_MAX_AGE = 60
 
 # -- Auth ----------------------------------------------------------------------
 
+# Password hashers -- ordered by preference. Django tries the first one on
+# every login. If the stored hash was made by a different hasher, Django
+# automatically rehashes with the preferred hasher on successful login.
+#
+# Why Argon2id first (OWASP 2026 recommendation):
+# - Memory-hard: Forces attackers to allocate memory per guess, defeating
+#   GPU/ASIC parallelism. RTX 5090 cracks PBKDF2 at 27.7 TH/s but Argon2id
+#   at ~980 H/s (28 million x slower).
+# - Side-channel resistant: Argon2id = Argon2i (data-independent) +
+#   Argon2d (data-dependent) hybrid. Resists both timing and cache attacks.
+# - Tunable: m=19 MiB, t=2, p=1 is minimum. m=64 MiB, t=3 for production.
+#
+# Migration: Existing PBKDF2 hashes are verified on login, then rehashed
+# with Argon2id automatically. No downtime, no migration script needed.
+# The old PBKDF2 hasher remains as fallback for any remaining old hashes.
+#
+# References:
+# - OWASP Password Storage Cheat Sheet (2026)
+# - https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html
+PASSWORD_HASHERS = [
+    "django.contrib.auth.hashers.Argon2PasswordHasher",    # Preferred
+    "django.contrib.auth.hashers.PBKDF2PasswordHasher",    # Fallback (existing hashes)
+    "django.contrib.auth.hashers.PBKDF2SHA1PasswordHasher",
+    "django.contrib.auth.hashers.BCryptSHA256PasswordHasher",
+    "django.contrib.auth.hashers.ScryptPasswordHasher",
+]
+
+# Argon2 configuration (OWASP minimums).
+# These are conservative defaults. Tune for your hardware:
+# - Target: ~250ms per hash on production hardware.
+# - Higher m/t = slower = more secure but worse UX.
+# - If too slow, reduce t (time cost) before reducing m (memory).
+ARGON2_DEFAULT_HASHES = 2       # Number of Argon2id iterations
+ARGON2_DEFAULT_MEMORY_COST = 19456  # 19 MiB in KiB
+ARGON2_DEFAULT_PARALLELISM = 1  # Parallel threads
+
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
     {"NAME": "django.contrib.auth.password_validation.MinimumLengthValidator"},
     {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
     {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},
 ]
+
+
+# -- Security (production) -----------------------------------------------------
+# These settings are for deployment behind a reverse proxy (nginx, ALB).
+# They enforce HTTPS, prevent cookie theft, and add browser security policies.
+# Only effective when DEBUG=False.
+
+# Force HTTPS redirect. All HTTP requests are redirected to HTTPS.
+# Only effective over HTTPS (reverse proxy terminates TLS).
+SECURE_SSL_REDIRECT = not DEBUG
+
+# Cookies: Secure=True means cookies are only sent over HTTPS.
+# Without this, session cookies could be intercepted over HTTP.
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
+
+# Prevent browsers from MIME-sniffing responses.
+# Complements the X-Content-Type-Options header set by middleware.
+SECURE_CONTENT_TYPE_NOSNIFF = True
+
+# HSTS: Tell browsers to only use HTTPS for 2 years.
+# Complements the Strict-Transport-Security header set by middleware.
+SECURE_HSTS_SECONDS = 63072000 if not DEBUG else 0
+SECURE_HSTS_INCLUDE_SUBDOMAINS = not DEBUG
+SECURE_HSTS_PRELOAD = not DEBUG
+
+# Prevent clickjacking via X-Frame-Options (Django built-in).
+# Complements the X-Frame-Options header set by middleware.
+X_FRAME_OPTIONS = "DENY"
+
+# Cross-origin requests: Restrict to same origin by default.
+# This prevents CSRF from external origins.
+CROSS_ORIGIN_OPENER_POLICY = "same-origin"
+CROSS_ORIGIN_RESOURCE_POLICY = "same-origin"
 
 
 # -- i18n ----------------------------------------------------------------------
@@ -127,6 +220,15 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 # -- Default primary key field type --------------------------------------------
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+
+# -- Request size limits ------------------------------------------------------
+# Prevent DoS via oversized request bodies. Without this limit, an attacker
+# can send a multi-GB payload that exhausts memory during parsing.
+# 1MB is generous for a blog API (text-based JSON). Adjust if file uploads
+# are added later.
+DATA_UPLOAD_MAX_MEMORY_SIZE = 1024 * 1024  # 1 MB
+FILE_UPLOAD_MAX_MEMORY_SIZE = DATA_UPLOAD_MAX_MEMORY_SIZE
 
 
 # -- Redis / Cache -------------------------------------------------------------
