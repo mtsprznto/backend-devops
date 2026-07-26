@@ -85,10 +85,14 @@ class RateLimitMiddleware:
 
         # Prune old windows (keep only current and previous)
         if count == 1:
-            # First request in this window -- clean up old windows
-            self._counters[ip] = {
-                k: v for k, v in self._counters[ip].items() if k >= window_start - self._window
-            }
+            # First request in this window -- clean up old windows.
+            # Delete old keys instead of rebuilding the dict, because
+            # rebuilding with a dict comprehension replaces the defaultdict
+            # with a plain dict, which causes KeyError on the next window.
+            cutoff = window_start - self._window
+            old_windows = [k for k in self._counters[ip] if k < cutoff]
+            for k in old_windows:
+                del self._counters[ip][k]
 
         if count > limit:
             retry_after = window_start + self._window - now
