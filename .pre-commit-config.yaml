@@ -1,0 +1,27 @@
+# =============================================================================
+# Pre-commit hooks -- Quality gates before every commit
+# =============================================================================
+# Why pre-commit over CI-only: CI catches issues after commit. Pre-commit
+# catches them before. The feedback loop is seconds instead of minutes.
+# More importantly, it prevents formatting commits from polluting git history.
+
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.14.0
+    hooks:
+      # Ruff check: linting (errors, unused imports, style issues)
+      - id: ruff
+        args: [--fix, --exit-non-zero-on-fix]
+      # Ruff format: automatic code formatting (replaces black + isort)
+      - id: ruff-format
+
+  # Prevent accidental commits of large files or secrets
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-added-large-files
+        args: [--maxkb=500]
+      - id: detect-private-key

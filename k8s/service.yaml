@@ -1,0 +1,22 @@
+# =============================================================================
+# Service -- ClusterIP for internal communication
+# =============================================================================
+# Why ClusterIP (not NodePort or LoadBalancer): The service is accessed
+# through the Ingress controller, not directly. ClusterIP provides an
+# internal DNS name and load balancing across pods.
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: blog-api
+  labels:
+    app: blog-api
+spec:
+  type: ClusterIP
+  selector:
+    app: blog-api
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP

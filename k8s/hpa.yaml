@@ -1,0 +1,42 @@
+# =============================================================================
+# HorizontalPodAutoscaler -- Scale pods based on CPU utilization
+# =============================================================================
+# Why 70% CPU target: At 70%, the service has headroom to handle traffic
+# spikes before the new pod is ready (which takes ~30 seconds for cold
+# start). At 90%, the service is already degraded before scaling. At 50%,
+# the HPA over-provisions and wastes resources.
+#
+# Why min 2 / max 10: 2 is the minimum for high availability. 10 is a
+# reasonable ceiling for a blog service. Adjust based on actual load.
+
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: blog-api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: blog-api
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120

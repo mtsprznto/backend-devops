@@ -1,0 +1,80 @@
+# =============================================================================
+# Deployment -- Blog API
+# =============================================================================
+# Why 2 minimum replicas: A single pod is a single point of failure. If the
+# pod crashes, restarts, or is evicted for node maintenance, the service is
+# unavailable. Two pods ensure that at least one pod is always serving traffic
+# during rolling updates and pod failures.
+#
+# Why rolling update strategy: Zero-downtime deployment. Kubernetes gradually
+# replaces old pods with new ones. The maxSurge=1 and maxUnavailable=0 ensure
+# that there is always at least one pod running during the update.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: blog-api
+  labels:
+    app: blog-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: blog-api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1        # Allow 1 extra pod during update
+      maxUnavailable: 0   # Never reduce below desired count
+  template:
+    metadata:
+      labels:
+        app: blog-api
+    spec:
+      # Security: run as non-root user (UID 1000).
+      # This limits the blast radius if the container is compromised.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: blog-api
+          image: blog-api:latest
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - configMapRef:
+                name: blog-api-config
+            - secretRef:
+                name: blog-api-secrets
+          # Liveness: is the process alive? Does NOT check database.
+          # If the database is down, the pod should NOT be restarted.
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          # Readiness: can the pod serve traffic? Checks database.
+          # If database is down, pod is removed from load balancer.
+          readinessProbe:
+            httpGet:
+              path: /api/ready
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 250m      # 0.25 CPU cores guaranteed
+              memory: 256Mi  # 256MB guaranteed
+            limits:
+              cpu: 1000m     # 1 CPU core burst limit
+              memory: 512Mi  # 512MB hard limit (OOMKilled if exceeded)
+      # Graceful shutdown: allow 30 seconds for in-flight requests to complete.
+      terminationGracePeriodSeconds: 30

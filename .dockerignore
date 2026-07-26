@@ -1,0 +1,46 @@
+# =============================================================================
+# .dockerignore -- Files excluded from Docker build context
+# =============================================================================
+# Reducing the build context speeds up builds and prevents leaking local state.
+
+# Version control
+.git
+.gitignore
+
+# Python
+__pycache__
+*.py[cod]
+*.egg-info
+.venv
+.pytest_cache
+.ruff_cache
+
+# Environment (secrets must never be in the image)
+.env
+
+# IDE / OS
+.DS_Store
+.vscode
+.idea
+*.swp
+
+# Documentation (not needed in the runtime image)
+docs/
+NOTES.md
+AGENTS.md
+README.md
+
+# Docker (avoid recursive builds)
+Dockerfile
+docker-compose.yml
+
+# Development tools
+mise.toml
+.pre-commit-config.yaml
+
+# Test infrastructure (not needed in production image)
+blog/tests/
+conftest.py
+
+# Static files (collected at build time, not copied from host)
+staticfiles/

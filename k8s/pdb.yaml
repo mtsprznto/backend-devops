@@ -1,0 +1,17 @@
+# =============================================================================
+# PodDisruptionBudget -- Protect availability during voluntary disruptions
+# =============================================================================
+# Why minAvailable: 1 -- During Kubernetes cluster upgrades, the cluster
+# controller evicts pods to drain nodes. Without a PDB, all pods can be
+# evicted simultaneously. minAvailable: 1 ensures at least one pod remains
+# running during voluntary disruptions (node drains, cluster upgrades).
+
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: blog-api
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: blog-api

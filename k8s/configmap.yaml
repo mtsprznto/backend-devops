@@ -1,0 +1,15 @@
+# =============================================================================
+# ConfigMap -- Non-sensitive configuration
+# =============================================================================
+# Why separate from Secrets: ConfigMap holds non-sensitive values (log level,
+# debug flag). Secrets hold credentials. Separating them allows different
+# access controls and rotation strategies.
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: blog-api-config
+data:
+  DEBUG: "false"
+  ALLOWED_HOSTS: "blog-api.example.com"
+  LOG_LEVEL: "INFO"

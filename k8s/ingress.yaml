@@ -1,0 +1,36 @@
+# =============================================================================
+# Ingress -- External access via NGINX ingress controller
+# =============================================================================
+# Why NGINX: It is the most common ingress controller in Kubernetes.
+# It handles TLS termination, rate limiting, and request routing.
+# The Ingress resource defines the routing rules; the controller
+# implements them.
+
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: blog-api
+  labels:
+    app: blog-api
+  annotations:
+    # NGINX-specific annotations
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - blog-api.example.com
+      secretName: blog-api-tls
+  rules:
+    - host: blog-api.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: blog-api
+                port:
+                  number: 8000

@@ -1,0 +1,87 @@
+# =============================================================================
+# docker-compose.yml -- Local development environment
+# =============================================================================
+# Usage:
+#   make setup     -- Build containers, run migrations, seed data
+#   make dev       -- Start development environment
+#   make test      -- Run test suite
+#   make seed      -- Populate database with test data (100k posts, 500k comments)
+#
+# Services:
+#   app   -- Django application (port 8000)
+#   db    -- PostgreSQL 16 (port 5432)
+#   redis -- Redis 7 (port 6379)
+
+services:
+  # ---------------------------------------------------------------------------
+  # Django Application
+  # ---------------------------------------------------------------------------
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    ports:
+      - "8000:8000"
+    environment:
+      - SECRET_KEY=local-dev-secret-key-not-for-production
+      - DEBUG=true
+      - ALLOWED_HOSTS=localhost,127.0.0.1
+      - DATABASE_URL=postgres://postgres:postgres@db:5432/backend_devops
+      - REDIS_URL=redis://redis:6379/0
+      - LOG_LEVEL=DEBUG
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      # Mount source code for hot-reload in development.
+      # In production, code is baked into the image.
+      - .:/app
+    command: >
+      sh -c "python manage.py migrate --noinput &&
+             python manage.py runserver 0.0.0.0:8000"
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL 16
+  # ---------------------------------------------------------------------------
+  db:
+    image: postgres:16-alpine
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: backend_devops
+    volumes:
+      # Named volume persists data across container restarts.
+      # Delete with: docker volume rm backend-devops_pgdata
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # pg_isready checks if the server is accepting connections.
+      # Without this, the app container may start before the database is ready,
+      # causing migration failures on first boot.
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # Redis 7
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    volumes:
+      - redisdata:/data
+
+volumes:
+  pgdata:
+  redisdata:
